@@ -1,21 +1,56 @@
 #!/usr/bin/env bash
-# tests/test_harness.sh — Shared test harness for fkzys-tools
-# Sourced by individual test files — NOT run directly.
+# Shared helpers for fkzys-tools tests; sourced, not run.
 
 set -uo pipefail
-# Note: no -e. Tests must continue running when assertions fail
-# so failures can be counted and reported by summary().
+# No -e: assertions must continue after failures so all tests run.
 
 PASS=0
 FAIL=0
 TESTS=0
 
-ok()   { PASS=$((PASS + 1)); TESTS=$((TESTS + 1)); echo "  ✓ $1"; }
-fail() { FAIL=$((FAIL + 1)); TESTS=$((TESTS + 1)); echo "  ✗ $1"; }
+ok() {
+    PASS=$((PASS + 1))
+    TESTS=$((TESTS + 1))
+    echo "  ✓ $1"
+}
 
-section() { echo ""; echo "── $1 ──"; }
+fail() {
+    FAIL=$((FAIL + 1))
+    TESTS=$((TESTS + 1))
+    echo "  ✗ $1"
+}
 
-# ── Summary ──────────────────────────────────────────────────
+assert_eq() {
+    local desc="$1" expected="$2" actual="$3"
+    if [[ "$expected" == "$actual" ]]; then
+        ok "$desc"
+    else
+        fail "$desc: expected '${expected}', got '${actual}'"
+    fi
+}
+
+assert_contains() {
+    local desc="$1" needle="$2" haystack="$3"
+    if [[ "$haystack" == *"$needle"* ]]; then
+        ok "$desc"
+    else
+        fail "$desc: '${needle}' not found"
+    fi
+}
+
+assert_not_contains() {
+    local desc="$1" needle="$2" haystack="$3"
+    if [[ "$haystack" != *"$needle"* ]]; then
+        ok "$desc"
+    else
+        fail "$desc: '${needle}' unexpectedly found"
+    fi
+}
+
+section() {
+    echo ""
+    echo "── $1 ──"
+}
 
 summary() {
     local name="${0##*/}"

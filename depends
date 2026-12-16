@@ -1,4 +1,5 @@
 # system
 system:bash
-system:grep
+system:coreutils
 system:findutils
+system:gawk

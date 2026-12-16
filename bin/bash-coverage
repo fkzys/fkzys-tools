@@ -1,29 +1,10 @@
 #!/bin/bash
-# bash-coverage — test coverage for fkzys ecosystem bash projects
-#
-# Measures which lines of bash scripts are executed during test runs.
-# Uses BASH_ENV + DEBUG trap — no source file modifications needed.
-#
-# Usage: bash-coverage [OPTIONS] -- COMMAND...
-#   -p, --project DIR     Project root (auto-discovers test scripts in tests/)
-#   -r, --report FILE     Write coverage report to FILE (default: stdout)
-#   --include PATTERN     Only track files matching regex pattern
-#   --exclude PATTERN     Exclude files matching regex pattern
-#   --min-coverage PCT    Exit 1 if coverage below threshold
-#   -h, --help            Show help
-#   -V, --version         Show version
-#
-# Examples:
-#   bash-coverage -- bash tests/test_config.sh
-#   bash-coverage -p ./atomic-upgrade        # auto-runs all tests in tests/
-#   bash-coverage --include 'common\.sh' -- bash tests/test.sh
-#   bash-coverage --min-coverage 80 -- make test
+# Measures bash line coverage through BASH_ENV and a DEBUG trap.
+# No source file modifications are needed.
 
 set -euo pipefail
 
-readonly VERSION="0.1.0"
-
-# ── Output formatting ──────────────────────────────────────────────
+readonly VERSION="0.2.0"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -32,72 +13,161 @@ CYAN='\033[0;36m'
 BOLD='\033[1m'
 NC='\033[0m'
 
-# ── State ──────────────────────────────────────────────────────────
-
 COVERAGE_DIR=""
 COVERAGE_FILE=""
 REPORT_FILE=""
+BADGE_FILE=""
 INCLUDE_PATTERN=""
 EXCLUDE_PATTERN=""
 MIN_COVERAGE=""
 PROJECT_DIR=""
+ORIG_PWD=""
 declare -a CMD=()
 
-# ── Cleanup ────────────────────────────────────────────────────────
-
 cleanup() {
+    local exit_code=$?
     set +e
     [[ -n "$COVERAGE_DIR" && -d "$COVERAGE_DIR" ]] && rm -rf "$COVERAGE_DIR"
+    return $exit_code
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
-# ── Report generation ──────────────────────────────────────────────
+list_executable_lines() {
+    local file="$1"
+    awk '
+    function paren_balance(line,    i, ch, quote, esc, bal, sq) {
+        sq = sprintf("%c", 39)
+        bal = 0
+        quote = ""
+        for (i = 1; i <= length(line); i++) {
+            ch = substr(line, i, 1)
+            if (quote != "") {
+                if (quote == "\"" && ch == "\\") {
+                    i++
+                    continue
+                }
+                if (ch == quote) quote = ""
+                continue
+            }
+            if (ch == "\"" || ch == sq) {
+                quote = ch
+                continue
+            }
+            if (ch == "#" && i > 1 && substr(line, i - 1, 1) ~ /[ \t]/ && substr(line, 1, i - 2) !~ /\$\{?$/) break
+            if (ch == "(") bal++
+            else if (ch == ")") bal--
+        }
+        return bal
+    }
+    BEGIN {
+        cont = 0
+        depth = 0
+        heredoc = ""
+        in_heredoc = 0
+    }
+    {
+        line = $0
+        if (in_heredoc) {
+            probe = line
+            sub(/^\t+/, "", probe)
+            if (probe == heredoc || line == heredoc) in_heredoc = 0
+            next
+        }
+        if (cont) {
+            cont = (line ~ /\\[ \t]*$/) ? 1 : 0
+            next
+        }
+        if (depth > 0) {
+            depth += paren_balance(line)
+            if (depth <= 0) {
+                depth = 0
+                print NR
+            }
+            next
+        }
+        if (line ~ /^[ \t]*$/ || line ~ /^[ \t]*#/) next
+        if (line ~ /^[ \t]*(then|fi|do|done|esac|else|elif|in|;;|\)|\{|\})[ \t]*$/) next
+        if (line !~ /<<</ && match(line, /<<-?[ \t]*['"'"'"]?[A-Za-z_][A-Za-z0-9_]*/)) {
+            heredoc = substr(line, RSTART, RLENGTH)
+            sub(/^<<-?[ \t]*/, "", heredoc)
+            gsub(/["'"'"']/, "", heredoc)
+            in_heredoc = 1
+            print NR
+            if (line ~ /\\[ \t]*$/) cont = 1
+            next
+        }
+        bal = paren_balance(line)
+        if (bal > 0) {
+            depth = bal
+            if (line ~ /\\[ \t]*$/) cont = 1
+            next
+        }
+        print NR
+        if (line ~ /\\[ \t]*$/) cont = 1
+    }
+    ' "$file"
+}
+
+write_badge_json() {
+    local pct="$1"
+    [[ -n "$BADGE_FILE" ]] || return 0
+    local color="red"
+    if (( pct >= 90 )); then
+        color="brightgreen"
+    elif (( pct >= 80 )); then
+        color="green"
+    elif (( pct >= 70 )); then
+        color="yellowgreen"
+    elif (( pct >= 60 )); then
+        color="yellow"
+    elif (( pct >= 50 )); then
+        color="orange"
+    fi
+    printf '{"schemaVersion":1,"label":"coverage","message":"%d%%","color":"%s"}\n' \
+        "$pct" "$color" > "$BADGE_FILE"
+}
 
 generate_report() {
     local coverage_file="$1"
 
-    if [[ ! -f "$coverage_file" ]] || [[ ! -s "$coverage_file" ]]; then
+    if [[ ! -f "$coverage_file" || ! -s "$coverage_file" ]]; then
         echo "No coverage data collected." >&2
         return 1
     fi
 
-    # Get unique file:line pairs (deduplicated)
     local -A file_covered=()
     local -A seen_lines=()
+    local line file lineno key
     while IFS= read -r line; do
         [[ -z "$line" ]] && continue
-        local file="${line%:*}"
-        local lineno="${line##*:}"
-        local key="${file}:${lineno}"
+        file="${line%:*}"
+        lineno="${line##*:}"
+        key="${file}:${lineno}"
         [[ -n "${seen_lines[$key]:-}" ]] && continue
         seen_lines["$key"]=1
         file_covered["$file"]+="${lineno} "
     done < "$coverage_file"
 
-    # Resolve PROJECT_DIR to absolute for reliable prefix stripping
-    local abs_project_dir=""
-    if [[ -n "${PROJECT_DIR:-}" && "$PROJECT_DIR" != /* ]]; then
-        abs_project_dir="$(realpath -m "$PROJECT_DIR" 2>/dev/null)" || abs_project_dir=""
-    else
-        abs_project_dir="${PROJECT_DIR:-}"
-    fi
-
-    # Normalize paths to absolute and resolve symlinks/../..
+    local abs_project_dir="${PROJECT_DIR:-}"
     local -A file_covered_normalized=()
+    local normalized
     for file in "${!file_covered[@]}"; do
-        local normalized
         normalized="$(realpath -m "$file" 2>/dev/null)" || continue
-        # Skip test files (they are the runners, not the target)
         [[ "$normalized" == */tests/* ]] && continue
         [[ "$normalized" == */test_*.sh ]] && continue
         [[ "$normalized" == *"/coverage-init.sh" ]] && continue
-        file_covered_normalized["$normalized"]="${file_covered[$file]}"
+        if [[ -n "$INCLUDE_PATTERN" && ! "$normalized" =~ $INCLUDE_PATTERN ]]; then
+            continue
+        fi
+        if [[ -n "$EXCLUDE_PATTERN" && "$normalized" =~ $EXCLUDE_PATTERN ]]; then
+            continue
+        fi
+        file_covered_normalized["$normalized"]+="${file_covered[$file]} "
     done
 
-    # Collect sorted file list (keep absolute paths as keys)
     local -a sorted_files=()
     for file in "${!file_covered_normalized[@]}"; do
         sorted_files+=("$file")
@@ -106,53 +176,61 @@ generate_report() {
         mapfile -t sorted_files < <(printf '%s\n' "${sorted_files[@]}" | sort)
     fi
 
-    # Calculate coverage
     local total_files=0
     local total_lines=0
     local total_covered=0
     local -a results=()
+    local cwd
+    cwd="$(pwd -P)"
+    local display_path covered_list covered_count exec_lines pct
+    local -A exec_set=()
 
     for file in "${sorted_files[@]}"; do
-        [[ -z "$file" ]] && continue
-        [[ -f "$file" ]] || continue
+        [[ -z "$file" || ! -f "$file" ]] && continue
 
-        local covered_list="${file_covered_normalized["$file"]}"
+        exec_set=()
+        exec_lines=0
+        while IFS= read -r lineno; do
+            [[ -z "$lineno" ]] && continue
+            exec_set["$lineno"]=1
+            exec_lines=$((exec_lines + 1))
+        done < <(list_executable_lines "$file")
+
+        covered_list="${file_covered_normalized["$file"]}"
+        covered_count=0
+        local -a covered_arr=()
         read -ra covered_arr <<< "$covered_list"
-        local covered_count=${#covered_arr[@]}
+        for lineno in "${covered_arr[@]}"; do
+            [[ -n "${exec_set[$lineno]:-}" ]] || continue
+            covered_count=$((covered_count + 1))
+        done
 
-        # Count executable lines (exclude blanks, comments, structural keywords)
-        local exec_lines
-        exec_lines=$(awk 'NF && !/^[[:space:]]*#/ && !/^[[:space:]]*(then|fi|do|done|esac|else|elif|in|;;|\)|\{|\})[[:space:]]*$/' "$file" 2>/dev/null | wc -l)
-        exec_lines=$((exec_lines + 0))
-
-        local pct=0
+        pct=0
         [[ $exec_lines -gt 0 ]] && pct=$((covered_count * 100 / exec_lines))
 
         total_files=$((total_files + 1))
         total_lines=$((total_lines + exec_lines))
         total_covered=$((total_covered + covered_count))
 
-        # Compute relative path from project dir (or cwd)
-        local display_path="$file"
+        display_path="$file"
         if [[ -n "$abs_project_dir" && "$file" == "${abs_project_dir}/"* ]]; then
             display_path="${file#"${abs_project_dir}/"}"
         else
-            display_path="${file#"$(pwd)/"}"
+            display_path="${file#"${cwd}/"}"
         fi
 
         results+=("${display_path}|${covered_count}|${exec_lines}|${pct}")
-        # Track max path length for column alignment
         if [[ ${#display_path} -gt ${max_path_len:-0} ]]; then
             max_path_len=${#display_path}
         fi
     done
 
-    # Print report
     print_coverage_report "${max_path_len:-4}" "${results[@]}"
     echo ""
 
     local overall_pct=0
     [[ $total_lines -gt 0 ]] && overall_pct=$((total_covered * 100 / total_lines))
+    write_badge_json "$overall_pct"
 
     echo "════════════════════════════════════"
     if [[ $overall_pct -ge 80 ]]; then
@@ -168,91 +246,82 @@ generate_report() {
         echo -e "${RED}Coverage ${overall_pct}% is below minimum ${MIN_COVERAGE}%${NC}" >&2
         return 1
     fi
-
     return 0
 }
 
 print_coverage_report() {
-    local max_path_len="$1"; shift
+    local max_path_len="$1"
+    shift
     local -a results=("$@")
 
     echo ""
     echo -e "${BOLD}Coverage Report:${NC}"
     echo ""
 
-    # Build header/footer separators of correct width
-    local path_header="FILE"
     local path_sep=""
     printf -v path_sep '%*s' "$max_path_len" ''
     path_sep="${path_sep// /-}"
 
-    printf "  %-${max_path_len}s %8s %8s %6s\n" "$path_header" "COVERED" "TOTAL" "COV%"
+    printf "  %-${max_path_len}s %8s %8s %6s\n" "FILE" "COVERED" "TOTAL" "COV%"
     printf "  %-${max_path_len}s %8s %8s %6s\n" "$path_sep" "-------" "-----" "----"
 
     local sorted=""
+    local r
     for r in "${results[@]}"; do
         sorted+="${r}"$'\n'
     done
-    sorted=$(echo "$sorted" | sort -t'|' -k4 -n)
+    sorted=$(printf '%s' "$sorted" | sort -t'|' -k4 -n)
 
+    local file covered total pct color
     while IFS='|' read -r file covered total pct; do
         [[ -z "$file" ]] && continue
-
-        local color=""
+        color="$RED"
         if [[ $pct -ge 80 ]]; then
             color="$GREEN"
         elif [[ $pct -ge 50 ]]; then
             color="$YELLOW"
-        else
-            color="$RED"
         fi
-
-        printf "  %-${max_path_len}s %8d %8d ${color}%5d%%${NC}\n" "$file" "$covered" "$total" "$pct"
+        printf "  %-${max_path_len}s %8d %8d ${color}%5d%%${NC}\n" \
+            "$file" "$covered" "$total" "$pct"
     done <<< "$sorted"
 }
 
-# ── Project auto-discovery ─────────────────────────────────────────
-
-discover_test_command() {
+discover_test_files() {
     local project_root="$1"
-
-    if [[ -d "${project_root}/tests" ]]; then
-        find "${project_root}/tests" \( -name 'test_*.sh' -o -name 'test.sh' \) 2>/dev/null | sort
-    fi
+    find "${project_root}/tests" \( -name 'test_*.sh' -o -name 'test.sh' \) 2>/dev/null | sort
 }
-
-# ── CLI parsing ────────────────────────────────────────────────────
 
 show_help() {
     cat << EOF
-bash-coverage v${VERSION} — test coverage for fkzys ecosystem bash projects
+bash-coverage v${VERSION} — measure bash line coverage during test runs
 
 Usage: bash-coverage [OPTIONS] -- COMMAND...
-       bash-coverage -p, --project DIR [-- COMMAND...]
+       bash-coverage -p DIR [OPTIONS]
 
-Measures which lines of bash scripts are executed during test runs.
-Uses BASH_ENV + DEBUG trap — no source file modifications needed.
+Runs COMMAND with BASH_ENV sourcing a DEBUG trap that records executed lines.
+No source file modifications are needed.
 
 Options:
-    -p, --project DIR     Project root (auto-discovers test scripts in tests/)
-    -r, --report FILE     Write coverage report to FILE (default: stdout)
-    --include PATTERN     Only track files matching regex pattern
-    --exclude PATTERN     Exclude files matching regex pattern
-    --min-coverage PCT    Exit 1 if coverage below threshold (0-100)
+    -p, --project DIR     Run tests discovered in DIR/tests from DIR
+    -r, --report FILE     Write coverage report to FILE
+    --badge FILE          Write shields.io endpoint JSON to FILE
+    --include PATTERN     Track only files matching regex PATTERN
+    --exclude PATTERN     Skip files matching regex PATTERN
+    --min-coverage PCT    Exit 1 when coverage is below PCT, 0-100
     -h, --help            Show this help
     -V, --version         Show version
 
 Examples:
     bash-coverage -- bash tests/test_config.sh
-    bash-coverage -p ./atomic-upgrade        # auto-runs all tests
+    bash-coverage -p .
     bash-coverage --include 'common\.sh' -- bash tests/test.sh
     bash-coverage --min-coverage 80 -- make test
+    bash-coverage --badge bash-coverage.json -p .
 
-Output:
-    Coverage per file with color coding:
-    - GREEN  (≥80%): good coverage
-    - YELLOW (≥50%): moderate coverage
-    - RED    (<50%): low coverage
+Exit status:
+    0    Command and minimum coverage check succeeded
+    1    Tool error or coverage below minimum
+    N    Exit status of a failed test command
 EOF
     exit 0
 }
@@ -265,16 +334,19 @@ parse_args() {
                 PROJECT_DIR="$2"; shift 2 ;;
             -r|--report)
                 [[ -n "${2:-}" ]] || { echo "ERROR: -r/--report requires a FILE argument" >&2; exit 1; }
-                REPORT_FILE="${2}"; shift 2 ;;
+                REPORT_FILE="$2"; shift 2 ;;
+            --badge)
+                [[ -n "${2:-}" ]] || { echo "ERROR: --badge requires a FILE argument" >&2; exit 1; }
+                BADGE_FILE="$2"; shift 2 ;;
             --include)
                 [[ -n "${2:-}" ]] || { echo "ERROR: --include requires a PATTERN argument" >&2; exit 1; }
-                INCLUDE_PATTERN="${2}"; shift 2 ;;
+                INCLUDE_PATTERN="$2"; shift 2 ;;
             --exclude)
                 [[ -n "${2:-}" ]] || { echo "ERROR: --exclude requires a PATTERN argument" >&2; exit 1; }
-                EXCLUDE_PATTERN="${2}"; shift 2 ;;
+                EXCLUDE_PATTERN="$2"; shift 2 ;;
             --min-coverage)
                 [[ -n "${2:-}" ]] || { echo "ERROR: --min-coverage requires a value" >&2; exit 1; }
-                if ! [[ "$2" =~ ^[0-9]+$ ]] || [[ "$2" -gt 100 ]]; then
+                if ! [[ "$2" =~ ^(100|[0-9]{1,2})$ ]]; then
                     echo "ERROR: --min-coverage must be an integer 0-100" >&2; exit 1
                 fi
                 MIN_COVERAGE="$2"; shift 2 ;;
@@ -296,71 +368,21 @@ parse_args() {
         esac
     done
 
-    if [[ -n "$PROJECT_DIR" && ${#CMD[@]} -eq 0 ]]; then
-        echo -e "${CYAN}Auto-discovering test files for project: ${PROJECT_DIR}${NC}"
-        local -a discovered=()
-        while IFS= read -r f; do
-            [[ -z "$f" ]] && continue
-            discovered+=("$f")
-        done < <(discover_test_command "$PROJECT_DIR")
+    ORIG_PWD="$(pwd -P)"
 
-        if [[ ${#discovered[@]} -eq 0 ]]; then
-            echo "ERROR: Could not discover test files for ${PROJECT_DIR}" >&2
-            echo "Specify manually: bash-coverage -p DIR -- COMMAND..." >&2
+    if [[ -n "$PROJECT_DIR" ]]; then
+        if [[ ! -d "$PROJECT_DIR" ]]; then
+            echo "ERROR: project directory not found: ${PROJECT_DIR}" >&2
             exit 1
         fi
-
-        # Single coverage dir for all tests
-        COVERAGE_DIR=$(mktemp -d)
-        COVERAGE_FILE="${COVERAGE_DIR}/coverage.log"
-        touch "$COVERAGE_FILE"
-
-        local init_script="${COVERAGE_DIR}/coverage-init.sh"
-        cat > "$init_script" << 'INITEOF'
-_coverage_log() {
-    local file="${BASH_SOURCE[1]:-${BASH_SOURCE[0]:-}}"
-    local line="${BASH_LINENO[0]:-}"
-    [[ -n "$file" && -n "$line" && -f "$file" ]] || return 0
-    if [[ -n "${COV_INCLUDE:-}" && ! "$file" =~ $COV_INCLUDE ]]; then
-        return 0
+        PROJECT_DIR="$(realpath -m "$PROJECT_DIR")"
+        [[ -n "$REPORT_FILE" && "$REPORT_FILE" != /* ]] && REPORT_FILE="${ORIG_PWD}/${REPORT_FILE}"
+        [[ -n "$BADGE_FILE" && "$BADGE_FILE" != /* ]] && BADGE_FILE="${ORIG_PWD}/${BADGE_FILE}"
+        cd "$PROJECT_DIR" || exit 1
     fi
-    if [[ -n "${COV_EXCLUDE:-}" && "$file" =~ $COV_EXCLUDE ]]; then
-        return 0
-    fi
-    echo "${file}:${line}" >> "$COV_LOG"
-}
-trap '_coverage_log' DEBUG
-set -T
-INITEOF
 
-        export BASH_ENV="$init_script"
-        export COV_LOG="$COVERAGE_FILE"
-        export COV_INCLUDE="$INCLUDE_PATTERN"
-        export COV_EXCLUDE="$EXCLUDE_PATTERN"
-
-        local worst_rc=0
-        for f in "${discovered[@]}"; do
-            echo -e "${CYAN}Running:${NC} bash ${f}"
-            echo -e "${CYAN}Collecting coverage...${NC}"
-            set +e
-            bash "$f"
-            local rc=$?
-            set -e
-            (( rc > worst_rc )) && worst_rc=$rc
-            echo -e "${CYAN}Coverage collection complete (exit: ${rc}).${NC}"
-            echo ""
-        done
-
-        unset BASH_ENV COV_LOG COV_INCLUDE COV_EXCLUDE
-
-        if [[ -n "$REPORT_FILE" ]]; then
-            generate_report "$COVERAGE_FILE" > "$REPORT_FILE"
-            echo -e "${CYAN}Report written to:${NC} ${REPORT_FILE}"
-        else
-            generate_report "$COVERAGE_FILE"
-        fi
-
-        return $worst_rc
+    if [[ -n "$PROJECT_DIR" && ${#CMD[@]} -eq 0 ]]; then
+        run_project_tests
     elif [[ ${#CMD[@]} -gt 0 ]]; then
         run_coverage_command "${CMD[@]}"
     else
@@ -370,66 +392,99 @@ INITEOF
     fi
 }
 
-run_coverage_command() {
-    # Accept array directly — no eval, no string joining
-    CMD=("$@")
-
-    COVERAGE_DIR=$(mktemp -d)
-    COVERAGE_FILE="${COVERAGE_DIR}/coverage.log"
-    touch "$COVERAGE_FILE"
-
-    local init_script="${COVERAGE_DIR}/coverage-init.sh"
+write_coverage_init() {
+    local init_script="$1"
     cat > "$init_script" << 'INITEOF'
 _coverage_log() {
     local file="${BASH_SOURCE[1]:-${BASH_SOURCE[0]:-}}"
     local line="${BASH_LINENO[0]:-}"
     [[ -n "$file" && -n "$line" && -f "$file" ]] || return 0
-    if [[ -n "${COV_INCLUDE:-}" && ! "$file" =~ $COV_INCLUDE ]]; then
-        return 0
-    fi
-    if [[ -n "${COV_EXCLUDE:-}" && "$file" =~ $COV_EXCLUDE ]]; then
-        return 0
-    fi
-    echo "${file}:${line}" >> "$COV_LOG"
+    printf '%s:%s\n' "$file" "$line" >> "$COV_LOG"
 }
+# Never toggle set -T in the trap; the trap fires on the toggle itself.
 trap '_coverage_log' DEBUG
 set -T
 INITEOF
+}
 
-    echo -e "${CYAN}Collecting coverage...${NC}"
-
+start_coverage() {
+    COVERAGE_DIR=$(mktemp -d)
+    COVERAGE_FILE="${COVERAGE_DIR}/coverage.log"
+    : > "$COVERAGE_FILE"
+    local init_script="${COVERAGE_DIR}/coverage-init.sh"
+    write_coverage_init "$init_script"
     export BASH_ENV="$init_script"
     export COV_LOG="$COVERAGE_FILE"
-    export COV_INCLUDE="$INCLUDE_PATTERN"
-    export COV_EXCLUDE="$EXCLUDE_PATTERN"
+}
 
-    # Run command directly — no eval, preserves spaces in paths
+stop_coverage() {
+    unset BASH_ENV COV_LOG
+}
+
+finish_run() {
+    local test_rc="$1"
+    local report_rc=0
+    if [[ -n "$REPORT_FILE" ]]; then
+        generate_report "$COVERAGE_FILE" > "$REPORT_FILE" || report_rc=$?
+        echo -e "${CYAN}Report written to:${NC} ${REPORT_FILE}"
+    else
+        generate_report "$COVERAGE_FILE" || report_rc=$?
+    fi
+    if (( test_rc != 0 )); then
+        return "$test_rc"
+    fi
+    return "$report_rc"
+}
+
+run_project_tests() {
+    echo -e "${CYAN}Auto-discovering test files for project: ${PROJECT_DIR}${NC}"
+    local -a discovered=()
+    local f
+    while IFS= read -r f; do
+        [[ -z "$f" ]] && continue
+        discovered+=("$f")
+    done < <(discover_test_files "$PROJECT_DIR")
+
+    if [[ ${#discovered[@]} -eq 0 ]]; then
+        echo "ERROR: Could not discover test files for ${PROJECT_DIR}" >&2
+        echo "Specify manually: bash-coverage -p DIR -- COMMAND..." >&2
+        exit 1
+    fi
+
+    start_coverage
+
+    local worst_rc=0
+    local rc
+    for f in "${discovered[@]}"; do
+        echo -e "${CYAN}Running:${NC} bash ${f}"
+        echo -e "${CYAN}Collecting coverage...${NC}"
+        set +e
+        bash "$f"
+        rc=$?
+        set -e
+        (( rc > worst_rc )) && worst_rc=$rc
+        echo -e "${CYAN}Coverage collection complete (exit: ${rc}).${NC}"
+        echo ""
+    done
+
+    stop_coverage
+    finish_run "$worst_rc"
+}
+
+run_coverage_command() {
+    CMD=("$@")
+    start_coverage
+    echo -e "${CYAN}Collecting coverage...${NC}"
+
     set +e
     "${CMD[@]}"
     local rc=$?
     set -e
 
-    unset BASH_ENV COV_LOG COV_INCLUDE COV_EXCLUDE
-
+    stop_coverage
     echo -e "${CYAN}Coverage collection complete (exit: ${rc}).${NC}"
     echo ""
-
-    if [[ -n "$REPORT_FILE" ]]; then
-        generate_report "$COVERAGE_FILE" > "$REPORT_FILE"
-        echo -e "${CYAN}Report written to:${NC} ${REPORT_FILE}"
-    else
-        generate_report "$COVERAGE_FILE"
-    fi
-    local report_rc=$?
-
-    # Return test command exit code (report generation failure is secondary)
-    return $(( rc != 0 ? rc : report_rc ))
+    finish_run "$rc"
 }
 
-# ── Entry ──────────────────────────────────────────────────────────
-
-main() {
-    parse_args "$@"
-}
-
-main "$@"
+parse_args "$@"

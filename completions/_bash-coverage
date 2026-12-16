@@ -1,0 +1,16 @@
+#compdef bash-coverage
+
+_bash-coverage() {
+    _arguments -C \
+        '(-h --help)'{-h,--help}'[Show help]' \
+        '(-V --version)'{-V,--version}'[Show version]' \
+        '(-p --project)'{-p,--project}'[Run tests from project root]:directory:_files -/' \
+        '(-r --report)'{-r,--report}'[Write report to file]:file:_files' \
+        '--badge[Write shields.io endpoint JSON]:file:_files' \
+        '--include[Track files matching pattern]:pattern:' \
+        '--exclude[Skip files matching pattern]:pattern:' \
+        '--min-coverage[Minimum coverage percent]:percent:' \
+        '*::command:_normal'
+}
+
+_bash-coverage "$@"

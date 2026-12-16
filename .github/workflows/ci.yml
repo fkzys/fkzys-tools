@@ -4,12 +4,16 @@ on:
   push:
     paths:
       - 'bin/**'
+      - 'completions/**'
+      - 'man/**'
       - 'tests/**'
       - 'Makefile'
       - '.github/workflows/ci.yml'
   pull_request:
     paths:
       - 'bin/**'
+      - 'completions/**'
+      - 'man/**'
       - 'tests/**'
       - 'Makefile'
       - '.github/workflows/ci.yml'
@@ -22,8 +26,7 @@ jobs:
       - name: Install shellcheck
         run: sudo apt-get update && sudo apt-get install -y shellcheck
       - name: shellcheck
-        run: |
-          shellcheck bin/bash-lint bin/bash-coverage bin/fkzys-audit
+        run: shellcheck bin/bash-coverage tests/test_bash_coverage.sh tests/test_harness.sh
 
   test:
     runs-on: ubuntu-latest
@@ -31,8 +34,4 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Run tests
-        run: |
-          for t in tests/test_bash_lint.sh tests/test_fkzys_audit.sh tests/test_bash_coverage.sh; do
-            echo "━━━ $t ━━━"
-            bash "$t" || exit 1
-          done
+        run: bash tests/test_bash_coverage.sh
